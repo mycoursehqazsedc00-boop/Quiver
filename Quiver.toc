@@ -1,0 +1,8 @@
+## Interface: 11200
+## Title: Quiver - |cff00ff00Hunter|r |cff88ccffOctoWoW|r
+## Notes: ClassicAPI 1.14.0+ stabilization and automatic diagnostic build for OctoWoW. Optional nampower/UnitXP_SP3 enhancements. Quiver.CastShotRotation.
+## Author: SabineWren, OctoWoW compatibility pass
+## Version: 3.7.0-Octo5-LegacyRotation1
+## SavedVariables: Quiver_Store, Quiver_Diagnostics
+
+Quiver.bundle.lua
