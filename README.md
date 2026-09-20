@@ -172,7 +172,12 @@ Find and cast a pet action if possible.
 Spammable Feign Death / trap preparation helper. It checks Feign Death cooldown, trap cooldown, player combat, and pet combat, then handles Feign Death and pet passive/follow state.
 
 ```lua
+-- Standard trap macro for most servers
 /run CastSpellByName("Frost Trap"); Quiver.FdPrepareTrap()
+
+-- Workaround for Turtle WoW CC2
+/run --CastSpellByName("Freezing Trap")
+/run Quiver.FdPrepareTrap(); CastSpellByName("Freezing Trap")
 ```
 
 > [!WARNING]
