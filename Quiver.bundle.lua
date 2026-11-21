@@ -478,6 +478,17 @@ return {
 			casting = casting, channeling = channeling, onswing = onswing, autoattack = autoattack,
 		}
 	end,
+
+	--- Returns (casting, channeling) booleans from nampower without
+	--- allocating a table, or (nil, nil) if nampower is absent or errors.
+	---@return nil|boolean casting
+	---@return nil|boolean channeling
+	IsCastingOrChanneling = function()
+		if not hasNampower then return nil, nil end
+		local ok, _castId, _visId, _autoId, casting, channeling = pcall(GetCurrentCastingInfo)
+		if not ok then return nil, nil end
+		return casting, channeling
+	end,
 }
 end)
 __bundle_register("__root", function(require, _LOADED, __bundle_register, __bundle_modules)
@@ -653,14 +664,31 @@ local procMissBlockedUntil = {}
 -- later attempt and so aren't blocked here. 20s comfortably outlasts how
 -- long one of these ammo procs would realistically sit unused anyway.
 local _PROC_IMMUNE_BLOCK_SECONDS = 20.0
+local getCurrentTargetGuid = function()
+	if type(GetUnitGUID) == "function" then
+		local ok, guid = pcall(GetUnitGUID, "target")
+		if ok and type(guid) == "string" and guid ~= "" then return guid end
+	end
+	if Mods.HasSuperWow then
+		local ok, exists, guid = pcall(UnitExists, "target")
+		if ok and exists and type(guid) == "string" and guid ~= "" then return guid end
+	end
+	return nil
+end
 if Mods.HasNampower then
 	local missTracker = CreateFrame("Frame")
 	missTracker:RegisterEvent("SPELL_MISS_SELF")
 	missTracker:SetScript("OnEvent", function()
-		-- arg1=casterGuid, arg2=targetGuid, arg3=spellId, arg4=missInfo
-		if string.upper(tostring(arg4)) == "IMMUNE" then
-			procMissBlockedUntil[arg3] = GetTime() + _PROC_IMMUNE_BLOCK_SECONDS
-			Diag.Trace("PROC_SHOT_IMMUNE_BLOCK", { spellId=arg3, targetGuid=arg2 })
+		-- arg1=casterGuid, arg2=targetGuid, arg3=spellId, arg4=missInfo (7=SPELL_MISS_IMMUNE, 8=SPELL_MISS_IMMUNE2)
+		if arg4 == 7 or arg4 == 8 or string.upper(tostring(arg4)) == "IMMUNE" then
+			local spellName = type(C_Spell) == "table" and type(C_Spell.GetSpellName) == "function" and C_Spell.GetSpellName(arg3) or nil
+			local englishName = spellName and Api.Spell.GetEnglishName(spellName) or nil
+			local key = englishName or spellName or arg3
+			procMissBlockedUntil[key] = {
+				untilTime = GetTime() + _PROC_IMMUNE_BLOCK_SECONDS,
+				targetGuid = arg2,
+			}
+			Diag.Trace("PROC_SHOT_IMMUNE_BLOCK", { spellId=arg3, key=key, targetGuid=arg2, missInfo=arg4 })
 		end
 	end)
 end
@@ -783,10 +811,13 @@ local castFiller = function()
 	if casted then nextFiller = other end
 end
 local CastShotRotation = function()
+	local currentTargetGuid = getCurrentTargetGuid()
 	for _i, proc in ipairs(PROC_SHOTS) do
 		if Api.Aura.PredBuffActiveByIdDirect(proc.AuraId) then
-			local blockedUntil = procMissBlockedUntil[proc.SpellId]
-			if blockedUntil == nil or GetTime() >= blockedUntil then
+			local block = procMissBlockedUntil[proc.English] or procMissBlockedUntil[proc.SpellId]
+			local isBlocked = block ~= nil and GetTime() < block.untilTime
+				and (currentTargetGuid == nil or block.targetGuid == nil or block.targetGuid == currentTargetGuid)
+			if not isBlocked then
 				local localized = Api.Spell.GetLocalizedName(proc.SpellId, proc.English)
 				if predOffCd(localized) then
 					castNoClipGuarded(localized)
@@ -1145,13 +1176,13 @@ local finishTrackedCast ---@type fun(guid: any): nil forward-declared: defined b
 local checkNampowerBackstop = function()
 	if not (isCastingShot and Mods.HasNampower and castingShotStartedAt ~= nil) then return end
 	if (GetTime() - castingShotStartedAt) < _NAMPOWER_BACKSTOP_GRACE then return end
-	local casting = Mods.GetCurrentCastingInfo()
+	local casting, channeling = Mods.IsCastingOrChanneling()
 	-- nampower reports no active cast/channel at all while we still think a
 	-- casted shot is in flight -- a lost UNIT_SPELLCAST_STOP/FAILED event,
 	-- the exact class of bug this fork's ClassicAPI stabilization already
 	-- targets. Clear the stuck state instead of waiting on it forever.
-	if casting ~= nil and not casting.casting and not casting.channeling then
-		Diag.Trace("AUTOSHOT_NAMPOWER_BACKSTOP", { currentCastGuid=currentCastGuid, casting=casting })
+	if casting ~= nil and not casting and not channeling then
+		Diag.Trace("AUTOSHOT_NAMPOWER_BACKSTOP", { currentCastGuid=currentCastGuid, casting=casting, channeling=channeling })
 		finishTrackedCast(currentCastGuid)
 	end
 end

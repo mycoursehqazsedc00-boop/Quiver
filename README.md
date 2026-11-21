@@ -137,19 +137,21 @@ Example:
 /run local a,b=Quiver.GetSecondsRemainingShoot(); local c=a and b < -0.25; local f=c and CastSpellByName or Quiver.CastNoClip; f("Steady Shot")
 ```
 
-#### CastShotRotation
+#### CastShotRotation (MM Hunter Macro — Turtle WoW 1.18.1)
 
-Single-keybind shot rotation, including "enhanced ammunition" proc handling and Aimed Shot cooldown "fishing". Priority on every call:
-
-1. A proc from a prior Aimed Shot is up (spell ID `58111` Enchanted -> Arcane Shot, `58110` Poisonous -> Serpent Sting, `58109` Explosive -> Multi-Shot) -> cast that shot, unless it's on a real cooldown or (with nampower) just proved immune against the current target, in which case it's skipped for now rather than stalling.
-2. Aimed Shot is off cooldown -> cast it.
-3. Aimed Shot is on cooldown -> alternate Steady Shot / Arcane Shot each press, "fishing" for this server's Aimed Shot cooldown reset (landing either one, or Aimed Shot itself, has a chance to reset it). The alternation only advances on presses that actually cast something, so it stays exactly one-for-one even when spammed continuously.
-
-Every branch goes through the same no-clip guard as the example above -- it will never clip your pending auto shot any more than that macro would, and won't interrupt/restart a cast already in flight either.
+`/run Quiver.CastShotRotation()` is a **single-keybind Marksmanship (MM) Hunter shot-rotation macro built specifically for Turtle WoW 1.18.1**. It handles Turtle WoW's Enhanced Ammunition procs and Aimed Shot cooldown reset "fishing" automatically.
 
 ```lua
 /run Quiver.CastShotRotation()
 ```
+
+Priority on every call:
+
+1. **Consume Enhanced Ammunition procs** from a prior Aimed Shot (`58111` Enchanted -> Arcane Shot, `58110` Poisonous -> Serpent Sting, `58109` Explosive -> Multi-Shot) -> cast that shot, unless it is on a real cooldown or (with nampower) just proved `IMMUNE` against the current target (skipped for 20s per target so it does not stall).
+2. **Aimed Shot** if off cooldown -> cast it.
+3. **Cooldown-reset fishing** while Aimed Shot is on cooldown -> strictly alternate Steady Shot and Arcane Shot on each press (landing either one, or Aimed Shot itself, can reset Aimed Shot's cooldown in Turtle WoW 1.18.1). The alternation only advances on presses that actually cast something, so it stays 1:1 even when spammed continuously.
+
+Every branch goes through the same no-clip guard as the example above -- it will never clip your pending Auto Shot any more than that macro would, and will not interrupt/restart a cast already in flight either.
 
 #### CastShotRotationLegacy
 
