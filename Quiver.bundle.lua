@@ -757,7 +757,7 @@ local predOffCd = function(spellNameLocalized)
 	if index == nil then return false end
 	local timeStartCd, durationCd = GetSpellCooldown(index, BOOKTYPE_SPELL)
 	if timeStartCd == 0 then return true end
-	return durationCd == 1.5
+	return durationCd == 1.5 or (timeStartCd + durationCd <= GetTime())
 end
 
 -- Server-specific "enhanced ammunition" proc buffs (not vanilla spells, so
@@ -3440,8 +3440,12 @@ local createUI=function()
 end
 
 local getCanHide=function()
+	if UnitAffectingCombat("player") or not Quiver_Store.IsLockedFrames then return false end
 	local now=GetTime()
-	return not UnitAffectingCombat("player") and L.Array.Every(frame.Bars,function(v) return now-v.TimeCastSec>=TRANQ_CD_SEC end) and Quiver_Store.IsLockedFrames
+	for _i,v in ipairs(frame.Bars) do
+		if now-v.TimeCastSec<TRANQ_CD_SEC then return false end
+	end
+	return true
 end
 local hideFrameDeleteBars=function() frame:Hide(); for _i,v in ipairs(frame.Bars) do poolProgressBar.Release(v) end; frame.Bars={} end
 local handleUpdate=function()
