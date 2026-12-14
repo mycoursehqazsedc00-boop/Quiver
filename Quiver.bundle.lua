@@ -481,13 +481,27 @@ return {
 
 	--- Returns (casting, channeling) booleans from nampower without
 	--- allocating a table, or (nil, nil) if nampower is absent or errors.
+	--- Normalizes nampower v5.0+ (1/nil) and v4.x (true/false) to booleans.
 	---@return nil|boolean casting
 	---@return nil|boolean channeling
 	IsCastingOrChanneling = function()
 		if not hasNampower then return nil, nil end
 		local ok, _castId, _visId, _autoId, casting, channeling = pcall(GetCurrentCastingInfo)
 		if not ok then return nil, nil end
-		return casting, channeling
+		return (casting and true or false), (channeling and true or false)
+	end,
+
+	--- Registers a unit event using ClassicAPI's C++-level RegisterUnitEvent
+	--- when available, falling back to RegisterEvent on older builds.
+	---@param f table
+	---@param eventName string
+	---@param unit string
+	RegisterUnitEvent = function(f, eventName, unit)
+		if type(f.RegisterUnitEvent) == "function" then
+			f:RegisterUnitEvent(eventName, unit)
+		else
+			f:RegisterEvent(eventName)
+		end
 	end,
 }
 end)
@@ -673,6 +687,10 @@ local getCurrentTargetGuid = function()
 		local ok, exists, guid = pcall(UnitExists, "target")
 		if ok and exists and type(guid) == "string" and guid ~= "" then return guid end
 	end
+	if type(UnitGUID) == "function" then
+		local ok, guid = pcall(UnitGUID, "target")
+		if ok and type(guid) == "string" and guid ~= "" then return guid end
+	end
 	return nil
 end
 if Mods.HasNampower then
@@ -752,12 +770,27 @@ end
 -- faster than the GCD) almost always see a nonzero cooldown on a spell
 -- with no real cooldown of its own (Aimed Shot) and fall through to its
 -- fallback every time.
-local predOffCd = function(spellNameLocalized)
+local cdBuf = {}
+local predOffCd = function(spellNameLocalized, spellId)
 	local index = Api.Spell.FindSpellIndex(spellNameLocalized)
 	if index == nil then return false end
+	if type(C_Spell) == "table" and type(C_Spell.GetSpellCooldown) == "function" then
+		local info = C_Spell.GetSpellCooldown(spellId or spellNameLocalized, cdBuf)
+		if info ~= nil then
+			if info.startTime == 0 or info.isOnGCD then return true end
+			return (info.startTime + info.duration) <= GetTime()
+		end
+	end
 	local timeStartCd, durationCd = GetSpellCooldown(index, BOOKTYPE_SPELL)
 	if timeStartCd == 0 then return true end
 	return durationCd == 1.5 or (timeStartCd + durationCd <= GetTime())
+end
+
+local predHasMana = function(spellNameLocalized, spellId)
+	if type(C_Spell) ~= "table" or type(C_Spell.IsSpellUsable) ~= "function" then return true end
+	local usable, noMana = C_Spell.IsSpellUsable(spellId or spellNameLocalized)
+	if not usable and noMana then return false end
+	return true
 end
 
 -- Server-specific "enhanced ammunition" proc buffs (not vanilla spells, so
@@ -797,12 +830,14 @@ local castFiller = function()
 	-- have one of its own to worry about, but check generically either
 	-- way), try the other one instead of wasting the press on a cast
 	-- that's guaranteed to fail.
-	if not predOffCd(fillerLocalized(pick)) then
+	local pickName = fillerLocalized(pick)
+	if not predOffCd(pickName, pick) or not predHasMana(pickName, pick) then
 		pick = other
 		other = (pick == Api.Spell.Id.SteadyShot) and Api.Spell.Id.ArcaneShot or Api.Spell.Id.SteadyShot
-		if not predOffCd(fillerLocalized(pick)) then return end -- both on cooldown -- nothing to do this press
+		pickName = fillerLocalized(pick)
+		if not predOffCd(pickName, pick) or not predHasMana(pickName, pick) then return end -- both on cooldown or OOM -- nothing to do this press
 	end
-	local casted = castNoClipGuarded(fillerLocalized(pick))
+	local casted = castNoClipGuarded(pickName)
 	-- Only advance to the other filler once a cast actually went out -- a
 	-- press withheld by the no-clip guard (e.g. several spam presses land
 	-- while the previous filler is still mid-cast) must not also advance
@@ -819,7 +854,7 @@ local CastShotRotation = function()
 				and (currentTargetGuid == nil or block.targetGuid == nil or block.targetGuid == currentTargetGuid)
 			if not isBlocked then
 				local localized = Api.Spell.GetLocalizedName(proc.SpellId, proc.English)
-				if predOffCd(localized) then
+				if predOffCd(localized, proc.SpellId) and predHasMana(localized, proc.SpellId) then
 					castNoClipGuarded(localized)
 					return
 				end
@@ -838,7 +873,7 @@ local CastShotRotation = function()
 		end
 	end
 	local aimedShot = Api.Spell.GetLocalizedName(Api.Spell.Id.AimedShot, "Aimed Shot")
-	if predOffCd(aimedShot) then
+	if predOffCd(aimedShot, Api.Spell.Id.AimedShot) and predHasMana(aimedShot, Api.Spell.Id.AimedShot) then
 		castNoClipGuarded(aimedShot)
 	else
 		castFiller()
@@ -1334,7 +1369,13 @@ local onEnable = function()
 	if frame == nil then frame = createUI() end
 	frame:SetScript("OnEvent", handleEvent)
 	frame:SetScript("OnUpdate", handleUpdate)
-	for _i, v in ipairs(_EVENTS) do frame:RegisterEvent(v) end
+	for _i, v in ipairs(_EVENTS) do
+		if string.find(v, "^UNIT_") then
+			Mods.RegisterUnitEvent(frame, v, "player")
+		else
+			frame:RegisterEvent(v)
+		end
+	end
 	if Mods.HasNampower then for _i, v in ipairs(_NAMPOWER_EVENTS) do frame:RegisterEvent(v) end end
 	if Quiver_Store.IsLockedFrames then frame:SetAlpha(0) else frame:SetAlpha(1) end
 	BorderStyle.Subscribe(MODULE_ID, function(_style)
@@ -2353,16 +2394,30 @@ local GetEnglishName = function(localized)
 	return nil
 end
 
+local spellIndexCache = {}
+local spellCacheFrame = CreateFrame("Frame")
+spellCacheFrame:RegisterEvent("SPELLS_CHANGED")
+spellCacheFrame:SetScript("OnEvent", function()
+	for k in pairs(spellIndexCache) do spellIndexCache[k] = nil end
+end)
+
 ---@param spellName string
 ---@return nil|integer spellIndex
 local FindSpellIndex = function(spellName)
+	if spellName == nil then return nil end
+	local cached = spellIndexCache[spellName]
+	if cached ~= nil then return cached or nil end
 	local numTabs = GetNumSpellTabs()
 	local _, _, tabOffset, numEntries = GetSpellTabInfo(numTabs)
 	local numSpells = tabOffset + numEntries
 	for spellIndex=1, numSpells do
 		local name, _rank = GetSpellName(spellIndex, BOOKTYPE_SPELL)
-		if name == spellName then return spellIndex end
+		if name == spellName then
+			spellIndexCache[spellName] = spellIndex
+			return spellIndex
+		end
 	end
+	spellIndexCache[spellName] = false
 	return nil
 end
 
@@ -2497,9 +2552,11 @@ local ApiSpell = require "Api/Spell.wow.lua"
 local Const = require "Constants.pure.lua"
 local Diag = require "Diagnostics.wow.lua"
 
+local auraBuf = {}
+
 local queryHelpfulByName = function(name)
 	if type(name) ~= "string" or name == "" then return nil end
-	return C_UnitAuras.GetAuraDataBySpellName("player", name, "HELPFUL")
+	return C_UnitAuras.GetAuraDataBySpellName("player", name, "HELPFUL", auraBuf)
 end
 
 local decodeAura = function(aura, traceName)
@@ -2536,7 +2593,7 @@ local GetIsActiveAndTimeLeftByTexture = function(targetTexture)
 		return false, 0
 	end
 	for i=1,Const.Aura_Cap do
-		local aura = C_UnitAuras.GetAuraDataByIndex("player", i, "HELPFUL")
+		local aura = C_UnitAuras.GetAuraDataByIndex("player", i, "HELPFUL", auraBuf)
 		if aura == nil then break end
 		if aura.icon == targetTexture then
 			local expiration = tonumber(aura.expirationTime) or 0
@@ -2586,11 +2643,11 @@ local queryHelpfulBySpellId = function(spellId)
 	if type(spellId) ~= "number" then return nil, nil end
 	if type(C_UnitAuras) == "table" then
 		if type(C_UnitAuras.GetPlayerAuraBySpellID) == "function" then
-			local aura = C_UnitAuras.GetPlayerAuraBySpellID(spellId)
+			local aura = C_UnitAuras.GetPlayerAuraBySpellID(spellId, auraBuf)
 			if aura ~= nil then return aura, "ClassicAPI:GetPlayerAuraBySpellID" end
 		end
 		if type(C_UnitAuras.GetUnitAuraBySpellID) == "function" then
-			local aura = C_UnitAuras.GetUnitAuraBySpellID("player", spellId, "HELPFUL")
+			local aura = C_UnitAuras.GetUnitAuraBySpellID("player", spellId, "HELPFUL", auraBuf)
 			if aura ~= nil then return aura, "ClassicAPI:GetUnitAuraBySpellID" end
 		end
 	end
@@ -2598,12 +2655,15 @@ local queryHelpfulBySpellId = function(spellId)
 		for i=1,Const.Aura_Cap do
 			local ok, buffId = pcall(GetPlayerBuffID, i)
 			if not ok or buffId == nil or buffId == 0 then break end
-			if buffId == spellId then return { spellId = spellId }, "SuperWoW:GetPlayerBuffID" end
+			if buffId == spellId then
+				auraBuf.spellId = spellId
+				return auraBuf, "SuperWoW:GetPlayerBuffID"
+			end
 		end
 	end
 	if type(C_UnitAuras) == "table" and type(C_UnitAuras.GetAuraDataByIndex) == "function" then
 		for i=1,Const.Aura_Cap do
-			local aura = C_UnitAuras.GetAuraDataByIndex("player", i, "HELPFUL")
+			local aura = C_UnitAuras.GetAuraDataByIndex("player", i, "HELPFUL", auraBuf)
 			if aura == nil then break end
 			if aura.spellId == spellId then return aura, "ClassicAPI:GetAuraDataByIndex" end
 		end
@@ -3281,6 +3341,7 @@ local Api=require "Api/Index.wow.lua"
 local Const=require "Constants.pure.lua"
 local FrameLock=require "Events/FrameLock.wow.lua"
 local Diag=require "Diagnostics.wow.lua"
+local Mods=require "Compat/Mods.wow.lua"
 local MODULE_ID="TrueshotAuraAlarm"
 local store=nil
 local frame=nil
@@ -3333,7 +3394,9 @@ end
 local onEnable=function()
 	if frame==nil then frame=createUI() end
 	frame:SetScript("OnEvent",handleEvent); frame:SetScript("OnUpdate",function() if aura.ShouldUpdate(arg1 or 0) then aura.UpdateUI() end end)
-	for _i,v in ipairs(_EVENTS) do frame:RegisterEvent(v) end
+	for _i,v in ipairs(_EVENTS) do
+		if v=="UNIT_FLAGS" or v=="UNIT_SPELLCAST_SUCCEEDED" then Mods.RegisterUnitEvent(frame,v,"player") else frame:RegisterEvent(v) end
+	end
 	frame:Show(); aura.UpdateUI()
 end
 local onDisable=function() if frame then frame:Hide(); for _i,v in ipairs(_EVENTS) do frame:UnregisterEvent(v) end end end
@@ -3569,7 +3632,10 @@ local handleEvent=function()
 end
 local onEnable=function()
 	if frame==nil then frame=createUI() end
-	frame:SetScript("OnEvent",handleEvent); frame:SetScript("OnUpdate",handleUpdate); for _i,v in ipairs(_EVENTS) do frame:RegisterEvent(v) end
+	frame:SetScript("OnEvent",handleEvent); frame:SetScript("OnUpdate",handleUpdate)
+	for _i,v in ipairs(_EVENTS) do
+		if v=="UNIT_SPELLCAST_SUCCEEDED" then Mods.RegisterUnitEvent(frame,v,"player") else frame:RegisterEvent(v) end
+	end
 	if Mods.HasNampower then for _i,v in ipairs(_NAMPOWER_EVENTS) do frame:RegisterEvent(v) end end
 	if getCanHide() then hideFrameDeleteBars() else frame:Show() end
 end
@@ -3697,7 +3763,9 @@ local _EVENTS={"PLAYER_TARGET_CHANGED","UNIT_FACTION","UNIT_HEALTH","SPELLS_CHAN
 local onEnable=function()
 	if frame==nil then frame,fontString=createUI() end
 	frame:SetScript("OnEvent",handleEvent); frame:SetScript("OnUpdate",handleUpdate)
-	for _i,v in ipairs(_EVENTS) do frame:RegisterEvent(v) end
+	for _i,v in ipairs(_EVENTS) do
+		if v=="UNIT_FACTION" or v=="UNIT_HEALTH" then Mods.RegisterUnitEvent(frame,v,"target") else frame:RegisterEvent(v) end
+	end
 	if Quiver_Store.IsLockedFrames then handleEvent() else frame:Show() end
 end
 local onDisable=function() if frame then frame:Hide(); for _i,v in ipairs(_EVENTS) do frame:UnregisterEvent(v) end end end
@@ -3918,7 +3986,7 @@ local onEnable = function()
 	if frame == nil then frame = createUI() end
 	if Quiver_Store.IsLockedFrames then frame:Hide() else frame:Show() end
 	frame:SetScript("OnEvent", handleEvent); frame:SetScript("OnUpdate", handleUpdate)
-	for _i,v in ipairs(_EVENTS) do frame:RegisterEvent(v) end
+	for _i,v in ipairs(_EVENTS) do Mods.RegisterUnitEvent(frame, v, "player") end
 	if Mods.HasNampower then for _i,v in ipairs(_NAMPOWER_EVENTS) do frame:RegisterEvent(v) end end
 	BorderStyle.Subscribe(MODULE_ID, function() if frame then styleCastbar(frame) end end)
 end
@@ -3949,6 +4017,7 @@ local Api = require "Api/Index.wow.lua"
 local Const = require "Constants.pure.lua"
 local FrameLock = require "Events/FrameLock.wow.lua"
 local Diag = require "Diagnostics.wow.lua"
+local Mods = require "Compat/Mods.wow.lua"
 
 local MODULE_ID = "AspectTracker"
 local store = nil---@type StoreAspectTracker
@@ -4045,7 +4114,9 @@ end
 local onEnable = function()
 	if frame == nil then frame = createUI() end
 	frame:SetScript("OnEvent", handleEvent)
-	for _i, v in ipairs(_EVENTS) do frame:RegisterEvent(v) end
+	for _i, v in ipairs(_EVENTS) do
+		if v == "UNIT_FLAGS" then Mods.RegisterUnitEvent(frame, v, "player") else frame:RegisterEvent(v) end
+	end
 	-- updateUI owns visibility. Do not unconditionally Show() afterward; doing
 	-- so resurrected the tracker while the player was already on a taxi.
 	updateUI()
